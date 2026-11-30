@@ -121,6 +121,7 @@ class Bridge:
     def report(self, active, state, done, stopped):
         payload = dict(deviceId=self.state['deviceId'], claimToken=active['claimToken'],
             orderId=active['order_id'], engineOrderId=active.get('engineId', ''),
+            generation=active.get('generation', 0),
             state=state, done=done, engineStopped=stopped)
         self.state['pendingReport'] = payload
         self.save()
@@ -136,7 +137,7 @@ class Bridge:
         self.state.pop('pendingReport')
         if result.get('closed') is True:
             print(f"{payload['orderId']}: WEB order closed ({result.get('orderStatus')}). Removed from receiver; verify this order is stopped in engine.", flush=True)
-        if payload['state'] == 'completed' or result.get('closed') is True:
+        if (payload['state'] == 'completed' and not result.get('superseded')) or result.get('closed') is True:
             self.state['jobs'].pop(payload['orderId'], None)
         self.save()
 
@@ -174,6 +175,8 @@ class Bridge:
                 print(f"{active['order_id']}: {error}", flush=True)
 
     def process_job(self, active):
+        if not self.sync_job(active):
+            return
         if active.get('needsReview'):
             return
         if not active.get('engineId'):
@@ -182,18 +185,26 @@ class Bridge:
             self.validate_engine()
             active['submissionIntent'] = True
             self.save()  # engine POST is deliberately never retried
-            result = self.request('/api/order', {'target_name': active['target_name'], 'amount': active['requested']}, engine=True)
+            result = self.request('/api/order', {'target_name': active['target_name'], 'amount': active['requested'] - active.get('baseDone', 0)}, engine=True)
             if not result.get('order_id'):
                 raise RuntimeError('Missing engine order ID; inspect engine')
             active['engineId'] = str(result['order_id'])
             self.save()
-        result = self.request('/api/order/' + urllib.parse.quote(active['engineId'], safe=''), engine=True)
+        try:
+            result = self.request('/api/order/' + urllib.parse.quote(active['engineId'], safe=''), engine=True)
+        except ApiError as error:
+            if error.engine and error.status == 404:
+                self.sync_job(active, missing=True)
+                print(f"{active['order_id']}: engine lost order history. Waiting for WEB admin recovery; no automatic duplicate submission.", flush=True)
+                return
+            raise
         if str(result.get('order_id')) != active['engineId']:
             raise RuntimeError('Engine order identity mismatch')
         done = result.get('added_likes')
-        if not isinstance(done, int) or isinstance(done, bool) or done < active.get('done', 0):
+        base = active.get('baseDone', 0)
+        if not isinstance(done, int) or isinstance(done, bool) or done < 0 or base + done < active.get('done', 0):
             raise RuntimeError('Invalid engine progress')
-        done = min(done, active['requested'])
+        done = min(base + done, active['requested'])
         status = result.get('status')
         stopped = status in ('DONE', 'STOPPED', 'ERROR', 'FAILED')
         state = 'completed' if status == 'DONE' and done == active['requested'] else ('needs_review' if stopped else 'running')
@@ -204,6 +215,45 @@ class Bridge:
             active['needsReview'] = True
             self.save()
             print('Engine stopped before quota: review required; other jobs continue.', flush=True)
+
+    def sync_job(self, active, missing=False):
+        payload = dict(deviceId=self.state['deviceId'], claimToken=active['claimToken'],
+                       orderId=active['order_id'], generation=active.get('generation', 0))
+        if missing:
+            payload.update(missingEngineOrderId=active['engineId'], observedDone=active.get('done', 0))
+        if active.get('submissionIntent') and not active.get('engineId'):
+            payload['uncertainSubmission'] = True
+        result = self.request('/api/v1/admin/buff-like/sync', payload)
+        if result.get('ok') is not True:
+            raise RuntimeError('WEB sync not acknowledged')
+        if result.get('closed'):
+            self.state['jobs'].pop(active['order_id'], None)
+            self.save()
+            print(f"{active['order_id']}: WEB {result.get('orderStatus')}; old tracking removed. Ensure old engine job is stopped.", flush=True)
+            return False
+        job = result.get('job')
+        if not isinstance(job, dict) or job.get('order_id') != active['order_id']:
+            raise RuntimeError('WEB sync identity mismatch')
+        generation = job.get('generation', 0)
+        if generation < active.get('generation', 0):
+            raise RuntimeError('WEB recovery generation moved backwards; inspect before continuing')
+        if generation != active.get('generation', 0):
+            # Admin-authorized generation fences old reports; persist before POST.
+            active.pop('engineId', None)
+            active.pop('submissionIntent', None)
+            active.pop('needsReview', None)
+            active.pop('reviewNoticeShown', None)
+            active['generation'] = generation
+            active['baseDone'] = job['recovery_base']
+            active['done'] = job['done']
+            print(f"{active['order_id']}: WEB recovery authorized; remaining {active['requested'] - active['baseDone']} likes.", flush=True)
+        if job.get('state') == 'needs_review':
+            active['needsReview'] = True
+            if not active.get('reviewNoticeShown'):
+                print(f"{active['order_id']}: waiting for WEB admin to confirm old engine stopped and actual delivered likes before recovery.", flush=True)
+                active['reviewNoticeShown'] = True
+        self.save()
+        return True
 
 
 def receive_loop(bridge, email, password):
@@ -220,7 +270,7 @@ def receive_loop(bridge, email, password):
             bridge.tick()
             retry_delay = 5
         except ApiError as error:
-            if not error.reconnect_web:
+            if not error.reconnect_web and not (error.engine and error.transient):
                 raise
             # A real login rejection is not a deployment outage. Avoid endless
             # password retries; an expired token on other routes gets one login.
@@ -229,7 +279,7 @@ def receive_loop(bridge, email, password):
             if error.status == 401:
                 logged_in = None
                 bridge.token = ''
-            print(f'WEB temporarily disconnected: {error}. Retry in {retry_delay}s; journal retained.', flush=True)
+            print(f'Connection temporarily unavailable: {error}. Retry in {retry_delay}s; journal retained.', flush=True)
             time.sleep(retry_delay)
             retry_delay = min(retry_delay * 2, 30)
             continue
@@ -261,8 +311,7 @@ def main():
         password = getpass.getpass('Admin password: ')
         print('Connecting to WEB backend...', flush=True)
         print('Checking ENGINE localhost port ' + str(args.port) + '...', flush=True)
-        bridge.validate_engine()
-        print('Connected. Ctrl+C stops receiver, not the engine. Keep journal for recovery.')
+        print('Receiver starting. Ctrl+C stops receiver, not the engine. Keep journal for recovery.')
         receive_loop(bridge, email, password)
 
 

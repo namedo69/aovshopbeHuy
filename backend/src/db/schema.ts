@@ -136,6 +136,9 @@ export const buffLikeJobs = pgTable('buff_like_jobs', {
   adminId: uuid('admin_id').references(() => users.id),
   engineOrderId: text('engine_order_id'),
   engineStopped: boolean('engine_stopped').notNull().default(false),
+  generation: integer('generation').notNull().default(0),
+  recoveryBase: integer('recovery_base').notNull().default(0),
+  recoveryReason: text('recovery_reason'),
   createdAt: created(),
   updatedAt: updated(),
 }, t => [index('buff_like_queue_idx').on(t.state, t.createdAt)]);

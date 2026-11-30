@@ -9,6 +9,9 @@ CREATE TABLE IF NOT EXISTS buff_like_jobs (
   admin_id uuid REFERENCES users(id),
   engine_order_id text,
   engine_stopped boolean NOT NULL DEFAULT false,
+  generation integer NOT NULL DEFAULT 0,
+  recovery_base integer NOT NULL DEFAULT 0,
+  recovery_reason text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
