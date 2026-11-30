@@ -57,4 +57,20 @@ describe('engine recovery fencing', () => {
     const update = mocks.query.mock.calls.find(([sql]) => sql.includes("recovery_reason='engine_order_missing'"));
     expect(update?.[1][1]).toBe(45); expect(update?.[0]).not.toContain('engine_stopped=true');
   });
+  it('auto resumes missing history from saved maximum without any wallet change', async () => {
+    row.state = 'running';
+    const res = await request(app).post('/sync').send({ ...owner, orderId: id, generation: 0,
+      missingEngineOrderId: 'OLD', observedDone: 45, autoResumeMissing: true });
+    expect(res.status).toBe(200);
+    const update = mocks.query.mock.calls.find(([sql]) => sql.includes('generation=generation+1'));
+    expect(update?.[1]).toEqual([id, 45, 'claimed', false]);
+    expect(mocks.query.mock.calls.some(([sql]) => /wallet|refund/.test(sql))).toBe(false);
+  });
+  it('never auto resumes refunded orders even when requested', async () => {
+    row.order_status = 'refunded';
+    const res = await request(app).post('/sync').send({ ...owner, orderId: id, generation: 0,
+      missingEngineOrderId: 'OLD', observedDone: 45, autoResumeMissing: true });
+    expect(res.body.closed).toBe(true);
+    expect(mocks.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE'))).toBe(false);
+  });
 });

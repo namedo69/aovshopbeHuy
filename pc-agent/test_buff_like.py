@@ -148,12 +148,31 @@ class RecoveryTests(unittest.TestCase):
 
     def test_missing_engine_order_enters_web_recovery_without_resubmit(self):
         self.bridge.sync_job = Mock(return_value=True)
+        self.bridge.validate_engine = Mock()
         active = self.bridge.state['active']
         active['engineId'] = 'old'
         self.bridge.request = Mock(side_effect=ApiError('missing', engine=True, status=404))
         self.bridge.process_job(active)
         self.bridge.sync_job.assert_called_with(active, missing=True)
         self.assertEqual(self.bridge.request.call_count, 1)
+
+    def test_missing_history_automatically_authorizes_remaining_without_refund(self):
+        active = self.bridge.state['active']
+        active.update(engineId='old', done=40)
+        self.bridge.sync_job = Bridge.sync_job.__get__(self.bridge)
+        self.bridge.validate_engine = Mock()
+        self.bridge.request = Mock(side_effect=[
+            {'ok': True, 'job': {'order_id': 'order', 'generation': 0, 'state': 'running'}},
+            ApiError('gone', engine=True, status=404),
+            {'ok': True, 'job': {'order_id': 'order', 'generation': 1, 'recovery_base': 40, 'done': 40, 'state': 'claimed'}},
+            {'ok': True, 'job': {'order_id': 'order', 'generation': 1, 'state': 'claimed'}},
+            {'order_id': 'new'}, {'order_id': 'new', 'status': 'RUNNING', 'added_likes': 10}, {'ok': True}])
+        self.bridge.process_job(active)
+        self.assertEqual(active['generation'], 1)
+        self.assertTrue(self.bridge.request.call_args_list[2].args[1]['autoResumeMissing'])
+        self.bridge.process_job(active)
+        self.assertEqual(self.bridge.request.call_args_list[4].args[1]['amount'], 60)
+        self.assertEqual(self.bridge.request.call_args_list[6].args[1]['done'], 50)
 
     def test_web_closed_is_checked_before_polling_engine(self):
         active = self.bridge.state.pop('active')

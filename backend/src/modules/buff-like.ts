@@ -24,6 +24,7 @@ buffLikeRouter.post('/sync', async (req, res) => {
     missingEngineOrderId: z.string().min(1).max(200).optional(),
     observedDone: z.number().int().min(0).max(1_000_000).optional(),
     uncertainSubmission: z.boolean().optional(),
+    autoResumeMissing: z.boolean().optional(),
   }), req.body);
   const client = await sqlClient.connect();
   try {
@@ -42,6 +43,26 @@ buffLikeRouter.post('/sync', async (req, res) => {
     if (data.missingEngineOrderId && data.generation === row.generation && (!row.engine_order_id || data.missingEngineOrderId === row.engine_order_id)) {
       const done = Math.max(row.done, data.observedDone ?? row.done);
       if (done > row.requested) throw new AppError(409, 'INVALID_PROGRESS', 'Tiến độ vượt số like yêu cầu');
+      if (data.autoResumeMissing && row.order_status === 'processing' &&
+          (['claimed','running'].includes(row.state) || (row.state === 'needs_review' && row.recovery_reason === 'engine_order_missing'))) {
+        const completed = done === row.requested;
+        const updated = await client.query(`UPDATE buff_like_jobs SET generation=generation+1,
+          recovery_base=$2,done=$2,state=$3,engine_order_id=NULL,engine_stopped=$4,
+          recovery_reason=NULL,updated_at=now() WHERE order_id=$1 RETURNING *`,
+        [row.order_id, done, completed ? 'completed' : 'claimed', completed]);
+        await client.query(`INSERT INTO audit_logs(actor_id,action,target_type,target_id,metadata)
+          VALUES($1,'buff_like.auto_resume','order',$2,$3::jsonb)`, [req.user!.id, row.order_id,
+          JSON.stringify({ previousEngineOrderId: data.missingEngineOrderId, previousGeneration: row.generation,
+            resumeBase: done, remaining: row.requested - done, deviceId: row.device_id,
+            source: 'last_saved_progress_after_engine_404', financialChange: false })]);
+        if (completed) {
+          await client.query("UPDATE orders SET status='completed',completed_at=now(),updated_at=now() WHERE id=$1", [row.order_id]);
+          await client.query(`INSERT INTO order_status_logs(order_id,from_status,to_status,actor_type,reason)
+            VALUES($1,'processing','completed','system','Engine history lost; last saved progress already full quota')`, [row.order_id]);
+        }
+        await client.query('COMMIT');
+        res.json(completed ? { ok: true, closed: true, orderStatus: 'completed' } : { ok: true, job: updated.rows[0] }); return;
+      }
       await client.query(`UPDATE buff_like_jobs SET state='needs_review',done=$2,
         engine_order_id=$3,recovery_reason='engine_order_missing',updated_at=now() WHERE order_id=$1`, [row.order_id, done, data.missingEngineOrderId]);
       row.state = 'needs_review'; row.done = done; row.recovery_reason = 'engine_order_missing';

@@ -194,8 +194,9 @@ class Bridge:
             result = self.request('/api/order/' + urllib.parse.quote(active['engineId'], safe=''), engine=True)
         except ApiError as error:
             if error.engine and error.status == 404:
+                self.validate_engine()
                 self.sync_job(active, missing=True)
-                print(f"{active['order_id']}: engine lost order history. Waiting for WEB admin recovery; no automatic duplicate submission.", flush=True)
+                print(f"{active['order_id']}: engine history missing; reconciled with WEB. Unfinished order resumes from last saved progress on next check; no refund.", flush=True)
                 return
             raise
         if str(result.get('order_id')) != active['engineId']:
@@ -220,7 +221,7 @@ class Bridge:
         payload = dict(deviceId=self.state['deviceId'], claimToken=active['claimToken'],
                        orderId=active['order_id'], generation=active.get('generation', 0))
         if missing:
-            payload.update(missingEngineOrderId=active['engineId'], observedDone=active.get('done', 0))
+            payload.update(missingEngineOrderId=active['engineId'], observedDone=active.get('done', 0), autoResumeMissing=True)
         if active.get('submissionIntent') and not active.get('engineId'):
             payload['uncertainSubmission'] = True
         result = self.request('/api/v1/admin/buff-like/sync', payload)
@@ -247,7 +248,11 @@ class Bridge:
             active['baseDone'] = job['recovery_base']
             active['done'] = job['done']
             print(f"{active['order_id']}: WEB recovery authorized; remaining {active['requested'] - active['baseDone']} likes.", flush=True)
-        if job.get('state') == 'needs_review':
+        if job.get('state') == 'needs_review' and job.get('recovery_reason') == 'engine_order_missing' and active.get('engineId'):
+            # v6 may have parked this job. Recheck the old ID; only a fresh
+            # 404 on a healthy engine may authorize automatic continuation.
+            active.pop('needsReview', None)
+        elif job.get('state') == 'needs_review':
             active['needsReview'] = True
             if not active.get('reviewNoticeShown'):
                 print(f"{active['order_id']}: waiting for WEB admin to confirm old engine stopped and actual delivered likes before recovery.", flush=True)
