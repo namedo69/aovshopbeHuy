@@ -7,7 +7,7 @@ import { sqlClient } from '../db/sql.js';
 import { AppError, amountSchema, calcDiscount, code, parse, requireAdmin, requireUser, sha256 } from '../lib/core.js';
 import { chungSucClient, extractEventCode } from './chungsuc-adapter.js';
 import { parseGroupChestInput } from './group-chest.js';
-import { buffLikeInput } from './buff-like.js';
+import { buffLikeInput, canDeleteBuffLike } from './buff-like.js';
 import { requireBuffPosts } from '../lib/buff-scan.js';
 
 export const orderRouter = Router();
@@ -23,7 +23,7 @@ async function assertBuffTargetAvailable(
   await client.query('SELECT pg_advisory_xact_lock(741027, hashtext($1::text))', [targetName]);
   const existing = await client.query<{ order_code: string; state: string }>(
     `SELECT o.order_code, b.state FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id
-     WHERE b.target_name=$1 AND o.status NOT IN ('completed','refunded','cancelled')
+     WHERE b.target_name=$1 AND o.deleted_at IS NULL AND o.status NOT IN ('completed','refunded','cancelled')
      ORDER BY b.created_at LIMIT 1`,
     [targetName],
   );
@@ -378,7 +378,7 @@ orderRouter.get('/', async (req, res) => {
       ) AS items
     FROM orders o
     LEFT JOIN order_items oi ON oi.order_id = o.id
-    WHERE o.user_id = $1
+    WHERE o.user_id = $1 AND o.deleted_at IS NULL
     GROUP BY o.id
     ORDER BY o.created_at DESC
     LIMIT 100
@@ -389,7 +389,7 @@ orderRouter.get('/', async (req, res) => {
 
 orderRouter.get('/:orderCode', async (req, res) => {
   const [order] = await db.select().from(orders).where(and(eq(orders.userId, req.user!.id), eq(orders.orderCode, String(req.params.orderCode))));
-  if (!order) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn hàng');
+  if (!order || order.deletedAt) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn hàng');
 
   // Lấy thêm thông tin đối tác nếu có
   const providerOrderRes = await sqlClient.query(`
@@ -418,7 +418,7 @@ orderRouter.get('/:orderCode', async (req, res) => {
  */
 orderRouter.get('/:orderCode/progress', async (req, res) => {
   const [order] = await db.select().from(orders).where(and(eq(orders.userId, req.user!.id), eq(orders.orderCode, String(req.params.orderCode))));
-  if (!order) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn hàng');
+  if (!order || order.deletedAt) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn hàng');
 
   const providerOrderRes = await sqlClient.query(`
     SELECT po.*, p.code as provider_code
@@ -514,7 +514,7 @@ adminOrderRouter.get('/', async (req, res) => {
   const limit = Math.min(Math.max(1, Number(req.query.limit) || 20), 100);
   const offset = (page - 1) * limit;
 
-  const conditions: string[] = [];
+  const conditions: string[] = ['o.deleted_at IS NULL'];
   const params: any[] = [];
   let paramIdx = 1;
 
@@ -572,19 +572,22 @@ adminOrderRouter.get('/', async (req, res) => {
           )
         ) FILTER (WHERE oi.id IS NOT NULL), '[]'::json
       ) AS items,
-      po.response_payload AS provider_response
+      po.response_payload AS provider_response,
+      to_jsonb(b) AS buff_like_job
     FROM orders o
     LEFT JOIN users u ON u.id = o.user_id
     LEFT JOIN order_items oi ON oi.order_id = o.id
     LEFT JOIN provider_orders po ON po.order_id = o.id
+    LEFT JOIN buff_like_jobs b ON b.order_id = o.id
     ${whereClause}
-    GROUP BY o.id, u.id, u.email, u.name, po.response_payload
+    GROUP BY o.id, u.id, u.email, u.name, po.response_payload, b.order_id
     ORDER BY o.created_at DESC
     LIMIT $${paramIdx++} OFFSET $${paramIdx++}
   `, dataParams);
 
   res.json({
-    data: result.rows,
+    data: result.rows.map(({ buff_like_job, ...order }) => ({ ...order,
+      can_delete_buff_like: Boolean(buff_like_job && canDeleteBuffLike({ ...buff_like_job, order_status: order.status })) })),
     pagination: {
       page,
       limit,
@@ -596,7 +599,7 @@ adminOrderRouter.get('/', async (req, res) => {
 
 adminOrderRouter.get('/:id', async (req, res) => {
   const [row] = await db.select().from(orders).where(eq(orders.id, String(req.params.id)));
-  if (!row) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn hàng');
+  if (!row || row.deletedAt) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn hàng');
   res.json({
     ...row,
     items: await db.select().from(orderItems).where(eq(orderItems.orderId, row.id)),
@@ -635,7 +638,7 @@ adminOrderRouter.post('/batch-status', async (req, res) => {
       SET status = $1,
           updated_at = NOW(),
           completed_at = CASE WHEN $1 = 'completed' THEN NOW() ELSE completed_at END
-      WHERE id IN (${inClause})
+      WHERE id IN (${inClause}) AND deleted_at IS NULL
       RETURNING id, order_code, status
     `;
 
@@ -666,9 +669,9 @@ adminOrderRouter.patch('/:id/status', async (req, res) => {
   const client = await sqlClient.connect();
   try {
     await client.query('BEGIN');
-    const result = await client.query('SELECT * FROM orders WHERE id=$1', [String(req.params.id)]);
+    const result = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [String(req.params.id)]);
     const row = result.rows[0];
-    if (!row) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn hàng');
+    if (!row || row.deleted_at) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn hàng');
     if (!transitions[row.status]?.includes(status)) throw new AppError(409, 'INVALID_TRANSITION', 'Chuyển trạng thái không hợp lệ');
 
     await client.query("UPDATE orders SET status=$2,updated_at=NOW(),completed_at=CASE WHEN $2='completed' THEN NOW() ELSE completed_at END WHERE id=$1", [String(row.id), status]);
@@ -689,9 +692,9 @@ adminOrderRouter.post('/:id/refund', async (req, res) => {
   const client = await sqlClient.connect();
   try {
     await client.query('BEGIN');
-    const result = await client.query('SELECT * FROM orders WHERE id=$1', [String(req.params.id)]);
+    const result = await client.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE', [String(req.params.id)]);
     const row = result.rows[0];
-    if (!row) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn hàng');
+    if (!row || row.deleted_at) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn hàng');
     if (row.status !== 'failed') throw new AppError(409, 'INVALID_TRANSITION', 'Chỉ hoàn tiền đơn đã xác nhận thất bại');
 
     const wallet = await client.query('UPDATE wallets SET balance_amount=balance_amount+$2,version=version+1 WHERE user_id=$1 RETURNING balance_amount-$2 AS before,balance_amount AS after', [row.user_id, row.total_amount]);
@@ -713,7 +716,7 @@ adminOrderRouter.post('/:id/refund', async (req, res) => {
 
 adminOrderRouter.post('/:id/retry', async (req, res) => {
   const [row] = await db.select().from(orders).where(eq(orders.id, String(req.params.id)));
-  if (!row || row.status !== 'failed') throw new AppError(409, 'INVALID_TRANSITION', 'Đơn không thể gửi lại');
+  if (!row || row.deletedAt || row.status !== 'failed') throw new AppError(409, 'INVALID_TRANSITION', 'Đơn không thể gửi lại');
   await db.insert(auditLogs).values({ actorId: req.user!.id, action: 'order.retry', targetType: 'order', targetId: row.id });
   await sqlClient.query("INSERT INTO outbox_jobs(type,aggregate_id,payload) VALUES('SEND_PROVIDER_ORDER',$1,'{}'::jsonb)", [row.id]);
   res.json({ queued: true });

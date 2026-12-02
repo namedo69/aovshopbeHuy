@@ -97,7 +97,7 @@ adminUserRouter.get('/:id/orders', async (req, res) => {
       ) AS items
     FROM orders o
     LEFT JOIN order_items oi ON oi.order_id = o.id
-    WHERE o.user_id = $1
+    WHERE o.user_id = $1 AND o.deleted_at IS NULL
     GROUP BY o.id
     ORDER BY o.created_at DESC
     LIMIT 10000

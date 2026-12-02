@@ -87,6 +87,7 @@ export const orders = pgTable('orders', {
   subtotalAmount: money('subtotal_amount'), discountAmount: money('discount_amount'), totalAmount: money('total_amount'),
   voucherId: uuid('voucher_id').references(() => vouchers.id), customerNote: text('customer_note'), providerStatus: text('provider_status'),
   completedAt: timestamp('completed_at', { mode: 'date', withTimezone: true }), createdAt: created(), updatedAt: updated(),
+  deletedAt: timestamp('deleted_at', { mode: 'date', withTimezone: true }),
 }, t => [index('orders_user_idx').on(t.userId, t.createdAt), uniqueIndex('orders_user_idempotency_unique').on(t.userId, t.idempotencyKey)]);
 export const orderItems = pgTable('order_items', {
   id: id(), orderId: uuid('order_id').notNull().references(() => orders.id), productId: uuid('product_id').notNull().references(() => products.id),

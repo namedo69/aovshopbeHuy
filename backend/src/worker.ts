@@ -49,7 +49,7 @@ async function processSendProviderOrder(jobId: string, orderId: string) {
   `, [orderId]);
   const order = orderRes.rows[0];
 
-  if (!order) {
+  if (!order || order.deleted_at) {
     await sqlClient.query("UPDATE outbox_jobs SET status='completed', locked_at=NULL WHERE id=$1", [jobId]);
     return;
   }

@@ -11,11 +11,44 @@ buffLikeCustomerRouter.use(requireUser);
 buffLikeCustomerRouter.get('/jobs', async (req, res) => {
   const result = await sqlClient.query(`SELECT b.order_id,b.target_name,b.requested,b.done,b.state,
     b.updated_at,o.order_code,o.status FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id
-    WHERE o.user_id=$1 ORDER BY b.created_at DESC LIMIT 100`, [req.user!.id]);
+    WHERE o.user_id=$1 AND o.deleted_at IS NULL ORDER BY b.created_at DESC LIMIT 100`, [req.user!.id]);
   res.json(result.rows);
 });
 buffLikeRouter.use(requireUser, requireAdmin);
 const owner = z.object({ deviceId: z.uuid(), claimToken: z.uuid() });
+
+export function canDeleteBuffLike(job: Record<string, any>) {
+  if (job.order_status === 'sending' || ['claimed', 'running'].includes(job.state)) return false;
+  // A refund or an offline PC is NOT proof that its engine has stopped.
+  if (!job.engine_stopped && (job.engine_order_id || job.device_id || job.claim_token || job.state === 'needs_review')) return false;
+  return ['queued', 'needs_review', 'completed'].includes(job.state);
+}
+
+buffLikeRouter.delete('/:id', async (req, res) => {
+  const id = parse(z.uuid(), req.params.id);
+  const client = await sqlClient.connect();
+  try {
+    await client.query('BEGIN');
+    // Same lock order as /claim: deletion cannot race a PC receiving the job.
+    await client.query('SELECT pg_advisory_xact_lock(741026, 18801)');
+    const result = await client.query(`SELECT b.*,o.status AS order_status,o.order_code,o.deleted_at
+      FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id WHERE b.order_id=$1 FOR UPDATE OF b,o`, [id]);
+    const row = result.rows[0];
+    if (!row) throw new AppError(404, 'NOT_FOUND', 'Không tìm thấy đơn Buff Like');
+    if (row.deleted_at) {
+      await client.query('COMMIT');
+      res.json({ ok: true, deleted: true }); return;
+    }
+    if (!canDeleteBuffLike(row)) throw new AppError(409, 'BUFF_ORDER_RUNNING', 'Không thể xóa: PC đã nhận, đơn đang chạy hoặc chưa xác nhận engine đã dừng');
+    await client.query('UPDATE orders SET deleted_at=now(),updated_at=now() WHERE id=$1', [id]);
+    await client.query(`INSERT INTO audit_logs(actor_id,action,target_type,target_id,metadata)
+      VALUES($1,'buff_like.delete','order',$2,$3::jsonb)`, [req.user!.id, id,
+      JSON.stringify({ orderCode: row.order_code, orderStatus: row.order_status, state: row.state,
+        done: row.done, requested: row.requested, financialChange: false })]);
+    await client.query('COMMIT');
+    res.json({ ok: true, deleted: true });
+  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+});
 
 // Reconcile the receiver with the web BEFORE polling an old engine ID. A 404
 // is evidence of missing history, not evidence that no likes were delivered.
@@ -29,16 +62,16 @@ buffLikeRouter.post('/sync', async (req, res) => {
   const client = await sqlClient.connect();
   try {
     await client.query('BEGIN');
-    const result = await client.query(`SELECT b.*,o.status AS order_status FROM buff_like_jobs b
+    const result = await client.query(`SELECT b.*,o.status AS order_status,o.deleted_at FROM buff_like_jobs b
       JOIN orders o ON o.id=b.order_id WHERE b.order_id=$1 FOR UPDATE OF b,o`, [data.orderId]);
     const row = result.rows[0];
     if (!row) throw new AppError(409, 'JOB_MISSING', 'Đơn không còn trên web; cần kiểm tra trước khi bỏ theo dõi');
     if (row.admin_id !== req.user!.id || row.device_id !== data.deviceId || row.claim_token !== data.claimToken) {
       throw new AppError(409, 'CLAIM_CONFLICT', 'PC không sở hữu đơn này');
     }
-    if (['completed','refunded','cancelled'].includes(row.order_status)) {
+    if (row.deleted_at || ['completed','refunded','cancelled'].includes(row.order_status)) {
       await client.query('COMMIT');
-      res.json({ ok: true, closed: true, orderStatus: row.order_status }); return;
+      res.json({ ok: true, closed: true, orderStatus: row.deleted_at ? 'deleted' : row.order_status }); return;
     }
     if (data.missingEngineOrderId && data.generation === row.generation && (!row.engine_order_id || data.missingEngineOrderId === row.engine_order_id)) {
       const done = Math.max(row.done, data.observedDone ?? row.done);
@@ -83,10 +116,10 @@ buffLikeRouter.post('/:id/recover', async (req, res) => {
   const client = await sqlClient.connect();
   try {
     await client.query('BEGIN');
-    const result = await client.query(`SELECT b.*,o.status AS order_status FROM buff_like_jobs b
+    const result = await client.query(`SELECT b.*,o.status AS order_status,o.deleted_at FROM buff_like_jobs b
       JOIN orders o ON o.id=b.order_id WHERE b.order_id=$1 FOR UPDATE OF b,o`, [String(req.params.id)]);
     const row = result.rows[0];
-    if (!row || row.order_status !== 'processing' || row.state !== 'needs_review' || row.generation !== data.generation) {
+    if (!row || row.deleted_at || row.order_status !== 'processing' || row.state !== 'needs_review' || row.generation !== data.generation) {
       throw new AppError(409, 'RECOVERY_CONFLICT', 'Đơn không chờ khôi phục hoặc đã được xử lý; tải lại danh sách');
     }
     if (data.confirmedDone < row.done || data.confirmedDone > row.requested) {
@@ -128,16 +161,16 @@ buffLikeRouter.post('/claim', async (req, res) => {
     await client.query('BEGIN');
     // Serialize claims while allowing up to ten owned jobs per PC.
     await client.query('SELECT pg_advisory_xact_lock(741026, 18801)');
-    const replay = await client.query('SELECT * FROM buff_like_jobs WHERE claim_token=$1', [data.claimToken]);
+    const replay = await client.query(`SELECT b.*,o.deleted_at FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id WHERE b.claim_token=$1`, [data.claimToken]);
     if (replay.rows[0]) {
       const row = replay.rows[0];
       if (row.device_id !== data.deviceId || row.admin_id !== req.user!.id) throw new AppError(409, 'CLAIM_CONFLICT', 'Đơn thuộc phiên PC khác');
       await client.query('COMMIT');
-      res.json({ job: row });
+      res.json({ job: row.deleted_at ? null : row });
       return;
     }
     const busy = await client.query(`SELECT 1 FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id
-      WHERE b.device_id=$1 AND b.state IN ('claimed','running','needs_review') AND o.status='processing'
+       WHERE b.device_id=$1 AND b.state IN ('claimed','running','needs_review') AND o.status='processing' AND o.deleted_at IS NULL
       HAVING count(*) >= 10`, [data.deviceId]);
     if (busy.rows.length) {
       await client.query('COMMIT');
@@ -145,7 +178,7 @@ buffLikeRouter.post('/claim', async (req, res) => {
       return;
     }
     const next = await client.query(`SELECT b.* FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id
-      WHERE b.state='queued' AND o.status='queued' ORDER BY b.created_at, b.order_id
+      WHERE b.state='queued' AND o.status='queued' AND o.deleted_at IS NULL ORDER BY b.created_at, b.order_id
       LIMIT 1 FOR UPDATE OF b,o`);
     if (!next.rows[0]) {
       await client.query('COMMIT');
@@ -175,15 +208,15 @@ buffLikeRouter.post('/report', async (req, res) => {
   const client = await sqlClient.connect();
   try {
     await client.query('BEGIN');
-    const result = await client.query(`SELECT b.*, o.status AS order_status FROM buff_like_jobs b
+    const result = await client.query(`SELECT b.*, o.status AS order_status,o.deleted_at FROM buff_like_jobs b
       JOIN orders o ON o.id=b.order_id WHERE b.order_id=$1 FOR UPDATE OF b,o`, [data.orderId]);
     const row = result.rows[0];
     if (!row || row.admin_id !== req.user!.id || row.device_id !== data.deviceId || row.claim_token !== data.claimToken) {
       throw new AppError(409, 'CLAIM_CONFLICT', 'PC không sở hữu đơn này');
     }
-    if (['refunded', 'cancelled'].includes(row.order_status)) {
+    if (row.deleted_at || ['refunded', 'cancelled'].includes(row.order_status)) {
       await client.query('COMMIT');
-      res.json({ ok: true, closed: true, orderStatus: row.order_status });
+      res.json({ ok: true, closed: true, orderStatus: row.deleted_at ? 'deleted' : row.order_status });
       return;
     }
     if (data.generation !== row.generation) {
@@ -218,7 +251,8 @@ buffLikeRouter.post('/report', async (req, res) => {
 
 buffLikeRouter.get('/jobs', async (_req, res) => {
   const result = await sqlClient.query(`SELECT b.order_id,b.target_name,b.requested,b.done,b.state,
-    b.engine_stopped,b.generation,b.recovery_reason,b.updated_at,o.order_code,o.status FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id
-    ORDER BY b.created_at DESC LIMIT 100`);
-  res.json(result.rows);
+    b.engine_stopped,b.engine_order_id,b.device_id,b.claim_token,b.generation,b.recovery_reason,b.updated_at,o.order_code,o.status FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id
+    WHERE o.deleted_at IS NULL ORDER BY b.created_at DESC LIMIT 100`);
+  res.json(result.rows.map(({ claim_token, device_id, engine_order_id, ...job }) => ({ ...job,
+    can_delete: canDeleteBuffLike({ ...job, claim_token, device_id, engine_order_id, order_status: job.status }) })));
 });
