@@ -140,6 +140,8 @@ export const buffLikeJobs = pgTable('buff_like_jobs', {
   generation: integer('generation').notNull().default(0),
   recoveryBase: integer('recovery_base').notNull().default(0),
   recoveryReason: text('recovery_reason'),
+  engineStatus: text('engine_status'),
+  engineMessage: text('engine_message'),
   createdAt: created(),
   updatedAt: updated(),
 }, t => [index('buff_like_queue_idx').on(t.state, t.createdAt)]);

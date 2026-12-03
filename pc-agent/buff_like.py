@@ -1,4 +1,4 @@
-"""chaysk.com -> original AutoBuffDoHot (4) localhost API. Python stdlib only."""
+"""chaysk.com -> AutoBuffTrangCaNhan / legacy AutoBuffDoHot localhost API."""
 import argparse
 import getpass
 import http.client
@@ -14,14 +14,17 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import uuid
+import re
+from contextlib import contextmanager
 
 
 class ApiError(RuntimeError):
-    def __init__(self, message, *, engine=False, status=None, transient=False):
+    def __init__(self, message, *, engine=False, status=None, transient=False, engine_message=''):
         super().__init__(message)
         self.engine = engine
         self.status = status
         self.transient = transient
+        self.engine_message = engine_message
 
     @property
     def reconnect_web(self):
@@ -46,6 +49,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise RuntimeError('Unexpected redirect; request not replayed')
 
 
+def safe_engine_message(value):
+    if not isinstance(value, str):
+        return ''
+    # Only engine-supplied message/error fields, never whole responses/account lists.
+    text = re.sub(r'(?i)(password|passwd|token|authorization|cookie|session|api[_-]?key)\s*[:=]\s*\S+', r'\1=[ẩn]', value)
+    return ''.join(ch for ch in text if ch in '\n\t' or ord(ch) >= 32)[:1000]
+
+
 class Bridge:
     def __init__(self, backend, port, state_path, max_jobs=10):
         if urllib.parse.urlsplit(backend).scheme != 'https':
@@ -61,9 +72,15 @@ class Bridge:
             self.state['jobs'][old['order_id']] = old
             self.state.pop('claimToken', None)
         self.token = ''
+        self.engine_tool = None
+        self.on_event = None
         self.save()
         self.remote = urllib.request.build_opener(NoRedirect())
         self.local = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}))
+
+    def emit(self, kind, **data):
+        if self.on_event:
+            self.on_event(kind, data)
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -85,6 +102,13 @@ class Bridge:
             with (self.local if engine else self.remote).open(req, timeout=20) as response:
                 result = json.load(response)
         except urllib.error.HTTPError as exc:
+            message = ''
+            if engine:
+                try:
+                    body = json.loads(exc.read(8192))
+                    message = safe_engine_message(body.get('error') or body.get('message'))
+                except (ValueError, OSError, AttributeError):
+                    pass
             hint = {
                 401: 'Check engine license.' if engine else 'Wrong login or expired session.',
                 403: 'Access denied; check admin permissions or engine license.',
@@ -94,12 +118,16 @@ class Bridge:
             }.get(exc.code, 'Server returned an error.')
             status = exc.code
             exc.close()
-            raise ApiError(f'{source} {path}: HTTP {status}. {hint}', engine=engine,
-                           status=status, transient=status in (408, 425, 429, 500, 502, 503, 504)) from None
+            raise ApiError(f'{source} {path}: HTTP {status}. {message or hint}', engine=engine,
+                           status=status, transient=status in (408, 425, 429, 500, 502, 503, 504), engine_message=message) from None
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             raise ApiError(f'{source} {path}: {describe_network_error(exc)}', engine=engine, transient=True) from None
         except (ValueError, UnicodeError):
             raise ApiError(f'{source} {path}: response is not valid JSON; check API address.', engine=engine, transient=not engine) from None
+        if engine and isinstance(result, dict) and result.get('ok') is False:
+            message = safe_engine_message(result.get('error') or result.get('message'))
+            # Without HTTP rejection semantics the POST outcome is still ambiguous.
+            raise ApiError(message or 'Engine rejected response', engine=True, engine_message=message)
         if not isinstance(result, (dict, list)) or (isinstance(result, dict) and result.get('ok') is False):
             raise RuntimeError('Invalid API response')
         return result
@@ -109,20 +137,37 @@ class Bridge:
         if result.get('user', {}).get('role') != 'admin':
             raise RuntimeError('Admin account required')
         self.token = result['accessToken']
+        self.emit('web', connected=True, message='Đã kết nối web (admin)')
 
     def validate_engine(self):
         status = self.request('/api/status', engine=True)
         slots = self.request('/api/slots', engine=True)
-        if status.get('tool') != 'AutoBuffDoHot_Khach' or status.get('pool_size', 0) <= 0:
-            raise RuntimeError('Open licensed engine (4) and load accounts first')
-        if slots.get('mode') != 'moments' or not isinstance(slots.get('orders'), list):
-            raise RuntimeError('Wrong engine API')
+        modes = {'AutoBuffTrangCaNhan_Khach': 'homepage', 'AutoBuffDoHot_Khach': 'moments'}
+        tool = status.get('tool')
+        if tool not in modes or status.get('license_valid') is False:
+            self.emit('engine', connected=False, message='Sai engine hoặc bản quyền không hợp lệ')
+            raise RuntimeError('Mở engine đã kích hoạt bản quyền: AutoBuffTrangCaNhan (18802) hoặc engine cũ (18801).')
+        if slots.get('mode') != modes[tool] or not isinstance(slots.get('orders'), list):
+            self.emit('engine', connected=False, message='Engine API trả sai chế độ')
+            raise RuntimeError('Engine API không đúng chế độ trang cá nhân / Khoảnh Khắc.')
+        if status.get('pool_size', 0) <= 0:
+            self.emit('engine', connected=False, message='Kho tài khoản engine trống — cần nạp acc_khach.txt')
+            raise RuntimeError('Kho tài khoản engine trống. Nạp acc_khach.txt trên engine trước.')
+        self.engine_tool = tool
+        self.emit('engine', connected=True, message=f'{tool} · {status.get("pool_size")} tài khoản · {modes[tool]}')
+        return status
 
-    def report(self, active, state, done, stopped):
+    def report(self, active, state, done, stopped, engine_status='', engine_message=''):
         payload = dict(deviceId=self.state['deviceId'], claimToken=active['claimToken'],
             orderId=active['order_id'], engineOrderId=active.get('engineId', ''),
             generation=active.get('generation', 0),
             state=state, done=done, engineStopped=stopped)
+        if engine_status:
+            payload['engineStatus'] = str(engine_status)[:50]
+        if engine_message:
+            payload['engineMessage'] = safe_engine_message(engine_message)
+        active.update(state=state, done=done, engineStatus=engine_status, engineMessage=safe_engine_message(engine_message))
+        self.emit('job', job=dict(active))
         self.state['pendingReport'] = payload
         self.save()
         self.flush_report()
@@ -139,6 +184,7 @@ class Bridge:
             print(f"{payload['orderId']}: WEB order closed ({result.get('orderStatus')}). Removed from receiver; verify this order is stopped in engine.", flush=True)
         if (payload['state'] == 'completed' and not result.get('superseded')) or result.get('closed') is True:
             self.state['jobs'].pop(payload['orderId'], None)
+            self.emit('closed', order_id=payload['orderId'], status=result.get('orderStatus', 'completed'))
         self.save()
 
     def tick(self):
@@ -150,6 +196,7 @@ class Bridge:
                 if isinstance(error, ApiError) and error.reconnect_web:
                     raise
                 print(f"{active['order_id']}: {error}", flush=True)
+                self.emit('error', order_id=active['order_id'], message=str(error))
                 if self.state.get('pendingReport'):
                     return
         if len(self.state['jobs']) < self.max_jobs:
@@ -173,19 +220,38 @@ class Bridge:
                 if isinstance(error, ApiError) and error.reconnect_web:
                     raise
                 print(f"{active['order_id']}: {error}", flush=True)
+                self.emit('error', order_id=active['order_id'], message=str(error))
 
     def process_job(self, active):
         if not self.sync_job(active):
             return
         if active.get('needsReview'):
             return
+        if active.get('engineId') and self.engine_tool is None:
+            self.validate_engine()
+        if active.get('engineId') and self.engine_tool:
+            previous_tool = active.get('engineTool', 'AutoBuffDoHot_Khach')
+            if previous_tool != self.engine_tool:
+                raise RuntimeError('Đơn thuộc engine cũ. Không chuyển mã đơn sang engine khác: dùng cổng cũ để hoàn tất/xử lý đơn trước.')
         if not active.get('engineId'):
             if active.get('submissionIntent'):
                 raise RuntimeError('Ambiguous engine submission: inspect engine; do not delete journal or retry order')
             self.validate_engine()
             active['submissionIntent'] = True
             self.save()  # engine POST is deliberately never retried
-            result = self.request('/api/order', {'target_name': active['target_name'], 'amount': active['requested'] - active.get('baseDone', 0)}, engine=True)
+            active['engineTool'] = self.engine_tool or 'AutoBuffTrangCaNhan_Khach'
+            self.save()
+            try:
+                result = self.request('/api/order', {'target_name': active['target_name'], 'amount': active['requested'] - active.get('baseDone', 0)}, engine=True)
+            except ApiError as error:
+                if error.engine and error.status in (400, 422):
+                    active.pop('submissionIntent', None)
+                    active['needsReview'] = True
+                    self.report(active, 'needs_review', active.get('done', active.get('baseDone', 0)), True,
+                                'REJECTED', error.engine_message or str(error))
+                    return
+                # Timeout/5xx/invalid JSON might follow creation. Never resubmit.
+                raise
             if not result.get('order_id'):
                 raise RuntimeError('Missing engine order ID; inspect engine')
             active['engineId'] = str(result['order_id'])
@@ -206,11 +272,16 @@ class Bridge:
         if not isinstance(done, int) or isinstance(done, bool) or done < 0 or base + done < active.get('done', 0):
             raise RuntimeError('Invalid engine progress')
         done = min(base + done, active['requested'])
-        status = result.get('status')
+        status = str(result.get('status', '')).upper()
+        if status not in ('QUEUED', 'SCOUTING', 'READY', 'RUNNING', 'DONE', 'STOPPED', 'ERROR', 'FAILED'):
+            raise RuntimeError('Engine trả trạng thái không nhận diện; giữ đơn để kiểm tra.')
         stopped = status in ('DONE', 'STOPPED', 'ERROR', 'FAILED')
         state = 'completed' if status == 'DONE' and done == active['requested'] else ('needs_review' if stopped else 'running')
         active['done'] = done
-        self.report(active, state, done, stopped)
+        message = safe_engine_message(result.get('message') or result.get('error'))
+        if state == 'needs_review' and not message:
+            message = f'Engine {status}: dừng trước khi đủ số like yêu cầu.'
+        self.report(active, state, done, stopped, status, message)
         print(f"{active['order_id']}: {state} {done}/{active['requested']}", flush=True)
         if state == 'needs_review':
             active['needsReview'] = True
@@ -229,6 +300,7 @@ class Bridge:
             raise RuntimeError('WEB sync not acknowledged')
         if result.get('closed'):
             self.state['jobs'].pop(active['order_id'], None)
+            self.emit('closed', order_id=active['order_id'], status=result.get('orderStatus'))
             self.save()
             print(f"{active['order_id']}: WEB {result.get('orderStatus')}; old tracking removed. Ensure old engine job is stopped.", flush=True)
             return False
@@ -236,6 +308,10 @@ class Bridge:
         if not isinstance(job, dict) or job.get('order_id') != active['order_id']:
             raise RuntimeError('WEB sync identity mismatch')
         generation = job.get('generation', 0)
+        active['state'] = job.get('state', active.get('state', 'claimed'))
+        active['engineStatus'] = job.get('engine_status') or active.get('engineStatus', '')
+        active['engineMessage'] = job.get('engine_message') or active.get('engineMessage', '')
+        self.emit('job', job=dict(active))
         if generation < active.get('generation', 0):
             raise RuntimeError('WEB recovery generation moved backwards; inspect before continuing')
         if generation != active.get('generation', 0):
@@ -261,11 +337,11 @@ class Bridge:
         return True
 
 
-def receive_loop(bridge, email, password):
+def receive_loop(bridge, email, password, stop_event=None):
     """Retry only safe web operations; claim tokens/reports remain persisted."""
     logged_in = None
     retry_delay = 5
-    while True:
+    while stop_event is None or not stop_event.is_set():
         try:
             if logged_in is None or time.monotonic() - logged_in > 600:
                 logged_in = None
@@ -273,8 +349,10 @@ def receive_loop(bridge, email, password):
                 logged_in = time.monotonic()
                 print('WEB login OK (admin). Connected/reconnected.', flush=True)
             bridge.tick()
+            bridge.emit('snapshot', jobs=[dict(job) for job in bridge.state['jobs'].values()])
             retry_delay = 5
         except ApiError as error:
+            bridge.emit('engine' if error.engine else 'web', connected=False, message=str(error))
             if not error.reconnect_web and not (error.engine and error.transient):
                 raise
             # A real login rejection is not a deployment outage. Avoid endless
@@ -285,32 +363,54 @@ def receive_loop(bridge, email, password):
                 logged_in = None
                 bridge.token = ''
             print(f'Connection temporarily unavailable: {error}. Retry in {retry_delay}s; journal retained.', flush=True)
-            time.sleep(retry_delay)
+            if stop_event is None:
+                time.sleep(retry_delay)
+            elif stop_event.wait(retry_delay):
+                return
             retry_delay = min(retry_delay * 2, 30)
             continue
-        time.sleep(5)
+        except RuntimeError as error:
+            if stop_event is None:
+                raise
+            bridge.emit('error', message=str(error))
+            if stop_event.wait(5):
+                return
+            continue
+        if stop_event is None:
+            time.sleep(5)
+        elif stop_event.wait(5):
+            return
+
+
+@contextmanager
+def journal_lock(state_path):
+    lock_path = Path(str(state_path) + '.lock')
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open('a+b') as lock:
+        lock.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                if lock_path.stat().st_size == 0:
+                    lock.write(b'0'); lock.flush(); lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RuntimeError('Receiver khác đang dùng state.json này. Tắt bản cũ trước khi mở bản mới.') from None
+        yield
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--backend', default='https://api.chaysk.com')
-    parser.add_argument('--port', type=int, default=18801)
+    parser.add_argument('--port', type=int, default=18802)
     parser.add_argument('--max-jobs', type=int, choices=range(1, 11), default=10, help='Maximum simultaneous owned orders (1-10)')
     parser.add_argument('--state', default=str(Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ChaySKBuffLike' / 'state.json'))
     args = parser.parse_args()
     # OS lock prevents two receivers sharing the same journal.
-    lock_path = Path(args.state + '.lock')
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open('a+b') as lock:
-        lock.seek(0)
-        if os.name == 'nt':
-            import msvcrt
-            if lock_path.stat().st_size == 0:
-                lock.write(b'0'); lock.flush(); lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with journal_lock(args.state):
         bridge = Bridge(args.backend, args.port, args.state, args.max_jobs)
         email = input('Admin email: ').strip()
         password = getpass.getpass('Admin password: ')

@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS buff_like_jobs (
   generation integer NOT NULL DEFAULT 0,
   recovery_base integer NOT NULL DEFAULT 0,
   recovery_reason text,
+  engine_status text,
+  engine_message text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );

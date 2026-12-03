@@ -73,4 +73,27 @@ describe('engine recovery fencing', () => {
     expect(res.body.closed).toBe(true);
     expect(mocks.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE'))).toBe(false);
   });
+  it('persists engine rejection reason without changing wallet or financial status', async () => {
+    row.state = 'claimed'; row.engine_order_id = null;
+    const res = await request(app).post('/report').send({ ...owner, orderId: id, generation: 0,
+      engineOrderId: '', state: 'needs_review', done: 40, engineStopped: true,
+      engineStatus: 'REJECTED', engineMessage: 'Không tìm thấy nhân vật' });
+    expect(res.status).toBe(200);
+    const update = mocks.query.mock.calls.find(([sql]) => sql.startsWith('UPDATE buff_like_jobs SET state='));
+    expect(update?.[1].slice(-2)).toEqual(['REJECTED', 'Không tìm thấy nhân vật']);
+    expect(mocks.query.mock.calls.some(([sql]) => /wallet|UPDATE orders/.test(sql))).toBe(false);
+  });
+  it('does not let stale attempts overwrite the new engine feedback', async () => {
+    row.generation = 1;
+    const res = await request(app).post('/report').send({ ...owner, orderId: id, generation: 0,
+      engineOrderId: 'OLD', state: 'needs_review', done: 40, engineStopped: true,
+      engineStatus: 'ERROR', engineMessage: 'old error' });
+    expect(res.body.superseded).toBe(true);
+    expect(mocks.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE'))).toBe(false);
+  });
+  it('rejects oversized engine messages', async () => {
+    const res = await request(app).post('/report').send({ ...owner, orderId: id, generation: 0,
+      engineOrderId: 'OLD', state: 'needs_review', done: 40, engineStopped: true, engineMessage: 'x'.repeat(1001) });
+    expect(res.status).toBe(400); expect(mocks.query).not.toHaveBeenCalled();
+  });
 });

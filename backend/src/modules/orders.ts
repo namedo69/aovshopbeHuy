@@ -8,7 +8,6 @@ import { AppError, amountSchema, calcDiscount, code, parse, requireAdmin, requir
 import { chungSucClient, extractEventCode } from './chungsuc-adapter.js';
 import { parseGroupChestInput } from './group-chest.js';
 import { buffLikeInput, canDeleteBuffLike } from './buff-like.js';
-import { requireBuffPosts } from '../lib/buff-scan.js';
 
 export const orderRouter = Router();
 export const adminOrderRouter = Router();
@@ -140,7 +139,8 @@ orderRouter.post('/', async (req, res) => {
       if (isBuffLike) {
         Object.assign(cleanedInput, buffLikeInput(product.input_schema, item.customerInput, item.quantity));
         await assertBuffTargetAvailable(client, String(cleanedInput.targetName));
-        await requireBuffPosts(String(cleanedInput.targetName));
+        // Profile likes do not require shared Moments posts. The engine resolves
+        // the character and reports any rejection back against this order.
       } else if (cleanedInput.productType === 'buff_like') {
         throw new AppError(400, 'INVALID_PRODUCT_TYPE', 'Sản phẩm không phải buff like');
       }
@@ -587,6 +587,8 @@ adminOrderRouter.get('/', async (req, res) => {
 
   res.json({
     data: result.rows.map(({ buff_like_job, ...order }) => ({ ...order,
+      buff_like_feedback: buff_like_job ? { state: buff_like_job.state, done: buff_like_job.done,
+        requested: buff_like_job.requested, engine_status: buff_like_job.engine_status, engine_message: buff_like_job.engine_message } : null,
       can_delete_buff_like: Boolean(buff_like_job && canDeleteBuffLike({ ...buff_like_job, order_status: order.status })) })),
     pagination: {
       page,

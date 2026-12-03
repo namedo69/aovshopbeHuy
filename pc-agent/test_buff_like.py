@@ -4,8 +4,9 @@ from pathlib import Path
 from unittest.mock import Mock
 from unittest.mock import patch
 import urllib.error
+import io
 from buff_like import ApiError, run_console, receive_loop
-from buff_like import Bridge
+from buff_like import Bridge, safe_engine_message
 
 
 class RecoveryTests(unittest.TestCase):
@@ -14,6 +15,7 @@ class RecoveryTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / 'state.json'
         self.bridge = Bridge('https://example.com', 18801, self.path)
+        self.bridge.engine_tool = 'AutoBuffDoHot_Khach'
         self.bridge.state['active'] = {
             'order_id': 'order', 'target_name': 'Hero', 'requested': 100,
             'claimToken': 'token', 'submissionIntent': True,
@@ -204,6 +206,110 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'Ambiguous'):
             self.bridge.process_job(active)
         self.assertEqual(self.bridge.request.call_count, 1)
+
+    def test_profile_engine_ready_without_moments_posts(self):
+        self.bridge.request = Mock(side_effect=[
+            {'tool': 'AutoBuffTrangCaNhan_Khach', 'mode': 'homepage', 'license_valid': True, 'pool_size': 15},
+            {'mode': 'homepage', 'orders': []}])
+        self.bridge.validate_engine()
+        self.assertEqual(self.bridge.engine_tool, 'AutoBuffTrangCaNhan_Khach')
+
+    def test_profile_engine_rejects_wrong_mode(self):
+        self.bridge.request = Mock(side_effect=[
+            {'tool': 'AutoBuffTrangCaNhan_Khach', 'pool_size': 15}, {'mode': 'moments', 'orders': []}])
+        with self.assertRaises(RuntimeError): self.bridge.validate_engine()
+
+    def test_engine_http_error_preserves_only_message_not_full_body(self):
+        self.bridge.local.open = Mock(side_effect=urllib.error.HTTPError('http://localhost', 400, 'bad', {},
+            io.BytesIO(b'{"error":"Target missing", "accounts":["secret-account"]}')))
+        with self.assertRaises(ApiError) as error:
+            self.bridge.request('/api/order', {}, engine=True)
+        self.assertEqual(error.exception.engine_message, 'Target missing')
+        self.assertNotIn('secret-account', str(error.exception))
+
+    def test_terminal_engine_error_reports_reason_to_web(self):
+        active = self.bridge.state['active']; active['engineId'] = 'engine'
+        self.bridge.request = Mock(side_effect=[{'order_id': 'engine', 'status': 'ERROR', 'added_likes': 0,
+            'message': 'Không tìm thấy nhân vật'}, {'ok': True}])
+        self.bridge.process_job(active)
+        payload = self.bridge.request.call_args.args[1]
+        self.assertEqual(payload['engineMessage'], 'Không tìm thấy nhân vật')
+        self.assertEqual(payload['engineStatus'], 'ERROR')
+        self.assertEqual(payload['state'], 'needs_review')
+        self.assertTrue(payload['engineStopped'])
+
+    def test_http_400_rejection_reports_without_reposting(self):
+        active = self.bridge.state['active']; active.pop('submissionIntent')
+        self.bridge.validate_engine = Mock()
+        self.bridge.request = Mock(side_effect=[ApiError('Rejected', engine=True, status=400,
+            engine_message='Tên nhân vật không hợp lệ'), {'ok': True}])
+        self.bridge.process_job(active)
+        self.bridge.process_job(active)
+        self.assertEqual(self.bridge.request.call_count, 2)
+        payload = self.bridge.request.call_args.args[1]
+        self.assertEqual(payload['engineStatus'], 'REJECTED')
+        self.assertEqual(payload['engineMessage'], 'Tên nhân vật không hợp lệ')
+        self.assertTrue(payload['engineStopped'])
+
+    def test_http_500_post_is_still_ambiguous_not_rejected(self):
+        active = self.bridge.state['active']; active.pop('submissionIntent')
+        self.bridge.validate_engine = Mock()
+        self.bridge.request = Mock(side_effect=ApiError('Internal error', engine=True, status=500))
+        with self.assertRaises(ApiError): self.bridge.process_job(active)
+        with self.assertRaisesRegex(RuntimeError, 'Ambiguous'): self.bridge.process_job(active)
+        self.assertEqual(self.bridge.request.call_count, 1)
+
+    def test_never_poll_old_engine_id_on_new_profile_engine(self):
+        active = self.bridge.state['active']; active['engineId'] = 'old'
+        self.bridge.engine_tool = 'AutoBuffTrangCaNhan_Khach'
+        self.bridge.request = Mock()
+        with self.assertRaisesRegex(RuntimeError, 'engine cũ'): self.bridge.process_job(active)
+        self.bridge.request.assert_not_called()
+
+    def test_message_redacts_credentials_and_bounds_length(self):
+        self.assertNotIn('supersecret', safe_engine_message('token=supersecret password=supersecret'))
+        self.assertEqual(len(safe_engine_message('x' * 2000)), 1000)
+
+    def test_gui_stop_event_prevents_login_and_requests(self):
+        import threading
+        event = threading.Event(); event.set()
+        self.bridge.login = Mock(); self.bridge.tick = Mock()
+        receive_loop(self.bridge, 'email', 'password', event)
+        self.bridge.login.assert_not_called(); self.bridge.tick.assert_not_called()
+
+    def test_profile_order_through_local_http_server_reports_failure_once(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        posts = []
+        class Engine(BaseHTTPRequestHandler):
+            def log_message(self, *_args): pass
+            def reply(self, data):
+                self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+            def do_GET(self):
+                if self.path == '/api/status': self.reply({'tool': 'AutoBuffTrangCaNhan_Khach', 'pool_size': 10, 'license_valid': True})
+                elif self.path == '/api/slots': self.reply({'mode': 'homepage', 'orders': []})
+                else: self.reply({'order_id': 'TCN00001', 'status': 'ERROR', 'added_likes': 0, 'message': 'Không tìm thấy nhân vật'})
+            def do_POST(self):
+                posts.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                self.reply({'ok': True, 'order_id': 'TCN00001'})
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Engine)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        self.bridge.engine = f'http://127.0.0.1:{server.server_port}'
+        self.bridge.engine_tool = None
+        active = self.bridge.state['active']; active.pop('submissionIntent')
+        original = self.bridge.request
+        reports = []
+        def request(path, data=None, engine=False):
+            if engine: return original(path, data, engine=True)
+            reports.append(data); return {'ok': True}
+        self.bridge.request = request
+        self.bridge.process_job(active); self.bridge.process_job(active)
+        self.assertEqual(posts, [{'target_name': 'Hero', 'amount': 100}])
+        self.assertEqual(reports[0]['engineMessage'], 'Không tìm thấy nhân vật')
+        self.assertEqual(active['engineTool'], 'AutoBuffTrangCaNhan_Khach')
 
 
 if __name__ == '__main__':

@@ -10,7 +10,7 @@ export const buffLikeCustomerRouter = Router();
 buffLikeCustomerRouter.use(requireUser);
 buffLikeCustomerRouter.get('/jobs', async (req, res) => {
   const result = await sqlClient.query(`SELECT b.order_id,b.target_name,b.requested,b.done,b.state,
-    b.updated_at,o.order_code,o.status FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id
+    b.engine_status,b.engine_message,b.updated_at,o.order_code,o.status FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id
     WHERE o.user_id=$1 AND o.deleted_at IS NULL ORDER BY b.created_at DESC LIMIT 100`, [req.user!.id]);
   res.json(result.rows);
 });
@@ -81,7 +81,7 @@ buffLikeRouter.post('/sync', async (req, res) => {
         const completed = done === row.requested;
         const updated = await client.query(`UPDATE buff_like_jobs SET generation=generation+1,
           recovery_base=$2,done=$2,state=$3,engine_order_id=NULL,engine_stopped=$4,
-          recovery_reason=NULL,updated_at=now() WHERE order_id=$1 RETURNING *`,
+          recovery_reason=NULL,engine_status=NULL,engine_message=NULL,updated_at=now() WHERE order_id=$1 RETURNING *`,
         [row.order_id, done, completed ? 'completed' : 'claimed', completed]);
         await client.query(`INSERT INTO audit_logs(actor_id,action,target_type,target_id,metadata)
           VALUES($1,'buff_like.auto_resume','order',$2,$3::jsonb)`, [req.user!.id, row.order_id,
@@ -101,8 +101,11 @@ buffLikeRouter.post('/sync', async (req, res) => {
       row.state = 'needs_review'; row.done = done; row.recovery_reason = 'engine_order_missing';
     }
     if (data.uncertainSubmission && data.generation === row.generation) {
-      await client.query(`UPDATE buff_like_jobs SET state='needs_review',recovery_reason='submission_unknown',updated_at=now() WHERE order_id=$1`, [row.order_id]);
+      await client.query(`UPDATE buff_like_jobs SET state='needs_review',recovery_reason='submission_unknown',
+        engine_status='SUBMISSION_UNKNOWN',engine_message='Chưa xác nhận engine đã nhận lệnh. Giữ đơn để kiểm tra, không tự gửi lại tránh chạy trùng.',updated_at=now() WHERE order_id=$1`, [row.order_id]);
       row.state = 'needs_review'; row.recovery_reason = 'submission_unknown';
+      row.engine_status = 'SUBMISSION_UNKNOWN';
+      row.engine_message = 'Chưa xác nhận engine đã nhận lệnh. Giữ đơn để kiểm tra, không tự gửi lại tránh chạy trùng.';
     }
     await client.query('COMMIT');
     res.json({ ok: true, job: row });
@@ -127,7 +130,7 @@ buffLikeRouter.post('/:id/recover', async (req, res) => {
     }
     const completed = data.confirmedDone === row.requested;
     await client.query(`UPDATE buff_like_jobs SET generation=generation+1,recovery_base=$2,done=$2,
-      state=$3,engine_order_id=NULL,engine_stopped=$4,recovery_reason=NULL,updated_at=now() WHERE order_id=$1`,
+      state=$3,engine_order_id=NULL,engine_stopped=$4,recovery_reason=NULL,engine_status=NULL,engine_message=NULL,updated_at=now() WHERE order_id=$1`,
     [row.order_id, data.confirmedDone, completed ? 'completed' : 'claimed', completed]);
     if (completed) {
       await client.query("UPDATE orders SET status='completed',completed_at=now(),updated_at=now() WHERE id=$1", [row.order_id]);
@@ -204,6 +207,8 @@ buffLikeRouter.post('/report', async (req, res) => {
     generation: z.number().int().min(0).default(0),
     state: z.enum(['running', 'completed', 'needs_review']),
     done: z.number().int().min(0).max(1_000_000), engineStopped: z.boolean(),
+    engineStatus: z.string().trim().max(50).optional(),
+    engineMessage: z.string().trim().max(1000).optional(),
   }), req.body);
   const client = await sqlClient.connect();
   try {
@@ -235,8 +240,9 @@ buffLikeRouter.post('/report', async (req, res) => {
       throw new AppError(409, 'ORDER_CLOSED', 'Đơn đã được quản trị thay đổi; dừng engine và kiểm tra');
     }
     await client.query(`UPDATE buff_like_jobs SET state=$2, done=$3, engine_order_id=$4,
-      engine_stopped=$5, updated_at=now() WHERE order_id=$1`,
-    [data.orderId, data.state, data.done, data.engineOrderId || null, data.engineStopped]);
+      engine_stopped=$5,engine_status=$6,engine_message=$7, updated_at=now() WHERE order_id=$1`,
+    [data.orderId, data.state, data.done, data.engineOrderId || null, data.engineStopped,
+      data.engineStatus ?? null, data.engineMessage ?? null]);
     if (data.state === 'completed' && row.state !== 'completed') {
       await client.query("UPDATE orders SET status='completed',completed_at=now(),updated_at=now() WHERE id=$1", [data.orderId]);
       await client.query("INSERT INTO order_status_logs(order_id,from_status,to_status,actor_type,reason) VALUES($1,'processing','completed','system','Buff like engine DONE, full quota')", [data.orderId]);
@@ -251,7 +257,7 @@ buffLikeRouter.post('/report', async (req, res) => {
 
 buffLikeRouter.get('/jobs', async (_req, res) => {
   const result = await sqlClient.query(`SELECT b.order_id,b.target_name,b.requested,b.done,b.state,
-    b.engine_stopped,b.engine_order_id,b.device_id,b.claim_token,b.generation,b.recovery_reason,b.updated_at,o.order_code,o.status FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id
+    b.engine_stopped,b.engine_order_id,b.device_id,b.claim_token,b.generation,b.recovery_reason,b.engine_status,b.engine_message,b.updated_at,o.order_code,o.status FROM buff_like_jobs b JOIN orders o ON o.id=b.order_id
     WHERE o.deleted_at IS NULL ORDER BY b.created_at DESC LIMIT 100`);
   res.json(result.rows.map(({ claim_token, device_id, engine_order_id, ...job }) => ({ ...job,
     can_delete: canDeleteBuffLike({ ...job, claim_token, device_id, engine_order_id, order_status: job.status }) })));
